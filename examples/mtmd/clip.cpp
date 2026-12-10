@@ -209,6 +209,7 @@ struct clip_hparams {
 
     float eps = 1e-6;
     float rope_theta = 0.0;
+    float swiglu_clamp = 0.0f; // glm5v: clamped SwiGLU (0 = disabled)
 
     std::vector<clip_image_size> image_res_candidates; // for llava-uhd style models
     int32_t image_crop_resolution;
@@ -568,6 +569,8 @@ struct clip_ctx {
 
 struct clip_graph {
     clip_ctx * ctx;
+    // flash-attn KV padding mask (shared by all layers), see build_attn
+    mutable ggml_tensor * fa_kv_pad_mask = nullptr;
     const clip_model & model;
     const clip_hparams & hparams;
 
@@ -1297,8 +1300,12 @@ struct clip_graph {
         const int n_token_out = n_patches / n_merge / n_merge;
         cur = ggml_reshape_4d(ctx0, cur, n_embd, n_merge, n_merge, n_token_out);
         cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 2, 0, 1, 3)); // [n_merge, n_merge, n_embd, n_token_out]
-        cur = ggml_conv_2d(ctx0, w, cur, n_merge, n_merge, 0, 0, 1, 1);
-        cur = ggml_reshape_2d(ctx0, cur, cur->ne[2], n_token_out);
+        // a kernel=stride=n_merge conv over one [n_merge, n_merge, n_embd] block per token is a plain matmul:
+        // out[oc, t] = sum_{kw,kh,ic} w[kw,kh,ic,oc] * x[kw,kh,ic,t]
+        // (avoids CUDA im2col, whose grid.z = n_token_out*n_embd overflows 65535 for real images)
+        GGML_ASSERT(w->ne[0] == n_merge && w->ne[1] == n_merge && w->ne[2] == n_embd && ggml_is_contiguous(w));
+        const int64_t k_dim = (int64_t) n_merge * n_merge * n_embd;
+        cur = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, w, k_dim, w->ne[3]), ggml_reshape_2d(ctx0, cur, k_dim, n_token_out));
         if (b) {
             cur = ggml_add(ctx0, cur, b);
         }
@@ -1318,10 +1325,14 @@ struct clip_graph {
         inp = ggml_cont_3d(ctx0, inp, n_embd, n_patches_x*n_patches_y, 1);
         inp = ggml_add(ctx0, inp, model.patch_bias);
         cb(inp, "patch_bias", -1);
-        return build_norm(inp, model.norm_embd_w, model.norm_embd_b, NORM_TYPE_RMS, eps, -1);
+        // post-conv norm (absent in GLM-5.x vision)
+        if (model.norm_embd_w) {
+            inp = build_norm(inp, model.norm_embd_w, model.norm_embd_b, NORM_TYPE_RMS, eps, -1);
+        }
+        return inp;
     }
 
-    // GLM4V / GLM-OCR vision encoder
+    // GLM4V / GLM5V / GLM-OCR vision encoder
     ggml_cgraph * build_glm4v() {
         GGML_ASSERT(model.patch_bias != nullptr);
         GGML_ASSERT(model.patch_embeddings_1 != nullptr);
@@ -3209,6 +3220,12 @@ private:
         switch (type_op) {
             case FFN_SILU:
                 if (gate) {
+                    if (hparams.swiglu_clamp > 0.0f) {
+                        // silu(min(gate, L)) * clamp(up, -L, L)
+                        const float L = hparams.swiglu_clamp;
+                        cur = ggml_clamp(ctx0, cur, -INFINITY, L);
+                        tmp = ggml_clamp(ctx0, tmp, -L, L);
+                    }
                     cur = ggml_swiglu_split(ctx0, cur, tmp);
                     cb(cur, "ffn_swiglu", il);
                 } else {
@@ -3281,6 +3298,24 @@ private:
 
         if (ctx->flash_attn_type == CLIP_FLASH_ATTN_TYPE_ENABLED) {
             ggml_tensor * v = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
+
+            // CUDA FA kernels require n_kv to be a multiple of 256 (the text KV cache is always padded).
+            // Vision encoders have arbitrary patch counts, so pad K/V and mask the padded columns.
+            const int64_t n_kv     = k->ne[1];
+            const int64_t n_kv_pad = GGML_PAD(n_kv, 256);
+            if (kq_mask == nullptr && n_kv_pad != n_kv && k->ne[3] == 1) {
+                const int64_t n_q_pad = GGML_PAD(q->ne[1], GGML_KQ_MASK_PAD);
+                if (fa_kv_pad_mask == nullptr || fa_kv_pad_mask->ne[0] != n_kv_pad || fa_kv_pad_mask->ne[1] != n_q_pad) {
+                    ggml_tensor * m = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv_pad, n_q_pad);
+                    ggml_set_name(m, "fa_kv_pad_mask");
+                    ggml_set_input(m);
+                    m->op_params[0] = (int32_t) n_kv; // number of valid kv columns, read when setting inputs
+                    fa_kv_pad_mask = ggml_cast(ctx0, m, GGML_TYPE_F16);
+                }
+                k = ggml_pad(ctx0, ggml_cont(ctx0, k), 0, n_kv_pad - n_kv, 0, 0);
+                v = ggml_pad(ctx0, ggml_cont(ctx0, v), 0, n_kv_pad - n_kv, 0, 0);
+                kq_mask = fa_kv_pad_mask;
+            }
 
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
@@ -3547,6 +3582,7 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
                 res = graph.build_qwen2vl();
             } break;
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_GLM5V:
             {
                 res = graph.build_glm4v();
             } break;
@@ -4055,6 +4091,28 @@ struct clip_model_loader {
                         log_ffn_op = "silu";
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         hparams.set_limit_image_tokens(8, 4096);
+                        hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                    } break;
+                case PROJECTOR_TYPE_GLM5V:
+                    {
+                        // glm4v tower with clamped SwiGLU and ceil-aligned, padded canvas
+                        hparams.rope_theta = 10000.0f;
+                        hparams.n_merge = 2;
+                        hparams.ffn_op = FFN_SILU;
+                        log_ffn_op = "silu";
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
+                        get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, false);
+                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
+                        {
+                            const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
+                            if (hparams.custom_image_min_tokens > 0) {
+                                hparams.image_min_pixels = hparams.custom_image_min_tokens * patch_area;
+                            }
+                            if (hparams.custom_image_max_tokens > 0) {
+                                hparams.image_max_pixels = hparams.custom_image_max_tokens * patch_area;
+                            }
+                        }
                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
                     } break;
                 case PROJECTOR_TYPE_MINIMAX_M3_VL:
@@ -4627,6 +4685,7 @@ struct clip_model_loader {
                     model.mm_eoi            = get_tensor(TN_TOK_EOI);
                 } break;
             case PROJECTOR_TYPE_GLM4V:
+            case PROJECTOR_TYPE_GLM5V:
                 {
                     model.mm_patch_merger_w = get_tensor(TN_MM_PATCH_MERGER);
                     model.mm_patch_merger_b = get_tensor(TN_MM_PATCH_MERGER_B);
@@ -5632,6 +5691,67 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, str
         case PROJECTOR_TYPE_LING3VL:
         case PROJECTOR_TYPE_GEMMA4V:
         case PROJECTOR_TYPE_GEMMA4UV:
+        case PROJECTOR_TYPE_GLM5V:
+            {
+                // canvas is ceil-aligned to patch_size*n_merge and fitted to the pixel budget;
+                // content is only downscaled to meet the budget, placed top-left, black padding right/bottom
+                GGML_ASSERT(params.image_min_pixels > 0 && params.image_max_pixels > 0);
+                const int64_t factor = (int64_t) params.patch_size * (params.n_merge == 0 ? 1 : params.n_merge);
+                const int64_t min_px = params.image_min_pixels;
+                const int64_t max_px = params.image_max_pixels;
+                const int64_t height = original_size.height;
+                const int64_t width  = original_size.width;
+                auto align = [factor](int64_t v) { return (v + factor - 1) / factor * factor; };
+
+                int64_t canvas_h = align(height);
+                int64_t canvas_w = align(width);
+                if (canvas_h * canvas_w < min_px) {
+                    const double scale = std::sqrt((double) min_px / (double) (height * width));
+                    canvas_h = align(std::max<int64_t>(1, (int64_t) std::ceil(height * scale)));
+                    canvas_w = align(std::max<int64_t>(1, (int64_t) std::ceil(width  * scale)));
+                }
+                if (canvas_h * canvas_w > max_px) {
+                    // largest content height whose aligned canvas fits the budget
+                    int64_t lo = 1, hi = height;
+                    int64_t best_h = factor, best_w = factor;
+                    while (lo <= hi) {
+                        const int64_t ch = (lo + hi) / 2;
+                        const int64_t cw = std::max<int64_t>(1, width * ch / height);
+                        const int64_t ah = align(ch);
+                        const int64_t aw = align(cw);
+                        if (ah * aw <= max_px) {
+                            best_h = ah; best_w = aw; lo = ch + 1;
+                        } else {
+                            hi = ch - 1;
+                        }
+                    }
+                    canvas_h = best_h;
+                    canvas_w = best_w;
+                }
+
+                // never upscale, unless below the min budget
+                double scale = std::min((double) canvas_h / height, (double) canvas_w / width);
+                if (height * width >= min_px) {
+                    scale = std::min(1.0, scale);
+                }
+                const int content_h = (int) std::max<int64_t>(1, std::min<int64_t>(canvas_h, (int64_t) std::floor(height * scale)));
+                const int content_w = (int) std::max<int64_t>(1, std::min<int64_t>(canvas_w, (int64_t) std::floor(width  * scale)));
+
+                clip_image_u8 content;
+                img_tool::resize(*img, content, {content_w, content_h}, img_tool::RESIZE_ALGO_BICUBIC, false);
+
+                clip_image_u8 canvas;
+                canvas.nx = (int) canvas_w;
+                canvas.ny = (int) canvas_h;
+                canvas.buf.resize(3 * canvas.nx * canvas.ny);
+                img_tool::fill(canvas, {0, 0, 0});
+                img_tool::composite(canvas, content, 0, 0);
+
+                clip_image_f32_ptr img_f32(clip_image_f32_init());
+                normalize_image_u8_to_f32(canvas, *img_f32, params.image_mean, params.image_std);
+                res_imgs->entries.push_back(std::move(img_f32));
+            } break;
+
         case PROJECTOR_TYPE_MINIMAX_M3_VL:
         case PROJECTOR_TYPE_GLM4V:
             {
@@ -6078,7 +6198,7 @@ const char * clip_patch_merge_type(const struct clip_ctx * ctx) {
 int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * img) {
     const auto & params = ctx->model.hparams;
     const int n_total = clip_n_output_tokens(ctx, img);
-    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V) {
+    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_GLM5V) {
         return img->nx / (params.patch_size * 2);
     }
     return n_total;
@@ -6086,7 +6206,7 @@ int clip_n_output_tokens_x(const struct clip_ctx * ctx, struct clip_image_f32 * 
 
 int clip_n_output_tokens_y(const struct clip_ctx * ctx, struct clip_image_f32 * img) {
     const auto & params = ctx->model.hparams;
-    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V) {
+    if (ctx->proj_type() == PROJECTOR_TYPE_QWEN2VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN25VL || ctx->proj_type() == PROJECTOR_TYPE_QWEN3VL || ctx->proj_type() == PROJECTOR_TYPE_LING3VL || ctx->proj_type() == PROJECTOR_TYPE_MINIMAX_M3_VL || ctx->proj_type() == PROJECTOR_TYPE_GLM4V || ctx->proj_type() == PROJECTOR_TYPE_GLM5V) {
         return img->ny / (params.patch_size * 2);
     }
     return 1;
@@ -6147,6 +6267,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_LING3VL:
         case PROJECTOR_TYPE_MINIMAX_M3_VL:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_GLM5V:
             {
                 // dynamic size (2 conv, so double patch size)
                 int x_patch = img->nx / (params.patch_size * 2);
@@ -6483,6 +6604,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_LING3VL:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_GLM5V:
             {
                 const int merge_ratio = hparams.n_merge;
                 const int pw = image_size_width  / patch_size;
@@ -6812,6 +6934,16 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
     //    }
     //}
 
+    // flash-attn KV padding mask (see clip_graph::build_attn)
+    if (ggml_tensor * m = ggml_graph_get_tensor(gf, "fa_kv_pad_mask"); m != nullptr && (m->flags & GGML_TENSOR_FLAG_INPUT)) {
+        const int64_t n_valid = m->op_params[0];
+        std::vector<float> mask(ggml_nelements(m), 0.0f);
+        for (int64_t r = 0; r < m->ne[1]; r++) {
+            std::fill(mask.begin() + r * m->ne[0] + n_valid, mask.begin() + (r + 1) * m->ne[0], -INFINITY);
+        }
+        ggml_backend_tensor_set(m, mask.data(), 0, ggml_nbytes(m));
+    }
+
     auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
@@ -6890,6 +7022,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_COGVLM:
         case PROJECTOR_TYPE_GLM4V:
+        case PROJECTOR_TYPE_GLM5V:
             return ctx->model.mm_4h_to_h_w->ne[1];
         default:
             GGML_ABORT("Unknown projector type");

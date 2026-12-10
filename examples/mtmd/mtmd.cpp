@@ -116,7 +116,7 @@ struct mtmd_context {
     bool print_timings;
     int n_threads;
     std::string media_marker;
-    const int n_embd_text;
+    int n_embd_text; // 0 for a vocab-only text model: then the projector's width
 
     // these are not token, but strings used to mark the beginning and end of image/audio embeddings
     std::string img_beg;
@@ -195,6 +195,10 @@ struct mtmd_context {
         // since we already validate n_embd of vision and audio mmproj,
         // we can safely assume that they are the same
         int n_embd_clip = clip_n_mmproj_embd(ctx_v ? ctx_v : ctx_a);
+        if (n_embd_text == 0) {
+            // a vocab-only text model (an encoder-only process such as strata-vision-ik) loads no hparams
+            n_embd_text = n_embd_clip;
+        }
         if (n_embd_text != n_embd_clip) {
             throw std::runtime_error(string_format(
                 "mismatch between text model (n_embd = %d) and mmproj (n_embd = %d)\n"
@@ -282,6 +286,11 @@ struct mtmd_context {
             // <|vision_start|> ... (image embeddings) ... <|vision_end|>
             img_beg = "<|vision_start|>";
             img_end = "<|vision_end|>";
+
+        } else if (proj == PROJECTOR_TYPE_GLM5V) {
+            // <|begin_of_image|> ... (image embeddings) ... <|end_of_image|>
+            img_beg = "<|begin_of_image|>";
+            img_end = "<|end_of_image|>";
 
         } else if (proj == PROJECTOR_TYPE_MINIMAX_M3_VL) {
             // ]<]start of image[>[ ... (image embeddings) ... ]<]end of image[>[
