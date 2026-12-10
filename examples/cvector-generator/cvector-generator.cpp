@@ -78,9 +78,30 @@ struct callback_data {
 
         // copy tensor data
         auto n_bytes = ggml_nbytes(t);
-        struct ggml_tensor * t_layer = ggml_new_tensor_2d(ctx_ggml, t->type, t->ne[0], t->ne[1]);
-        t_layer->data = malloc(n_bytes); // TODO @ngxson : get rid of this malloc somehow
-        ggml_backend_tensor_get(t, t_layer->data, 0, n_bytes);
+        // hyper-connection models (e.g. glm5-next) expose l_out as [n_embd, n_hc, n_tokens]:
+        // average the residual streams down to [n_embd, n_tokens]
+        const int64_t n_hc  = t->ne[2] > 1 ? t->ne[1] : 1;
+        const int64_t n_tok = t->ne[2] > 1 ? t->ne[2] : t->ne[1];
+        GGML_ASSERT(ggml_is_contiguous(t));
+        struct ggml_tensor * t_layer = ggml_new_tensor_2d(ctx_ggml, t->type, t->ne[0], n_tok);
+        t_layer->data = malloc(ggml_nbytes(t_layer)); // TODO @ngxson : get rid of this malloc somehow
+        if (n_hc == 1) {
+            ggml_backend_tensor_get(t, t_layer->data, 0, n_bytes);
+        } else {
+            std::vector<float> buf(ggml_nelements(t));
+            ggml_backend_tensor_get(t, buf.data(), 0, n_bytes);
+            float * dst = (float *) t_layer->data;
+            const int64_t ne0 = t->ne[0];
+            for (int64_t it = 0; it < n_tok; ++it) {
+                for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                    float sum = 0.0f;
+                    for (int64_t ih = 0; ih < n_hc; ++ih) {
+                        sum += buf[(it * n_hc + ih) * ne0 + i0];
+                    }
+                    dst[it * ne0 + i0] = sum / n_hc;
+                }
+            }
+        }
         ggml_set_name(t_layer, ggml_get_name(t));
         //print_debug_tensor(t_layer);
 
@@ -95,7 +116,9 @@ struct callback_data {
     // all zero rows in the diff tensor will also be removed
     // NOTE: final layer is ignored. we only have (n_layers - 1) to process
     std::vector<struct ggml_tensor *> calc_diff() {
-        for (float il = 0; il < v_pos.size(); il++) {
+        // some archs (e.g. glm5-next) also name the final layer output l_out: keep only n_layers - 1
+        const size_t n_use = std::min(v_pos.size(), (size_t) (n_layers - 1));
+        for (size_t il = 0; il < n_use; il++) {
             float * a = (float *) v_pos[il]->data;
             float * b = (float *) v_neg[il]->data;
             size_t n_elem = ggml_nelements(v_pos[il]);
@@ -322,17 +345,21 @@ static std::vector<std::string> ctrlvec_load_prompt_file(std::string path, bool 
 static int cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * cb_data = (callback_data *) user_data;
     static const char * l_out_name = "l_out";
-    const bool is_l_out = strncmp(t->name, l_out_name, strlen(l_out_name)) == 0;
+    // only the layer output itself ("l_out-<il>"), not derived views like "l_out-<il> (reshaped)"
+    const bool is_l_out = strncmp(t->name, l_out_name, strlen(l_out_name)) == 0 && strchr(t->name, ' ') == nullptr;
 
     if (ask) {
         return is_l_out ? 1 : 0;
     }
 
-    if (!is_l_out || t->ne[1] != cb_data->n_tokens) {
+    // plain models: [n_embd, n_tokens]; hyper-connection models: [n_embd, n_hc, n_tokens]
+    const int64_t n_tok = t->ne[2] > 1 ? t->ne[2] : t->ne[1];
+    if (!is_l_out || n_tok != cb_data->n_tokens) {
         return 1;
     }
 
     // save the tensor to current context
+    if (getenv("CVEC_DEBUG")) fprintf(stderr, "cb l_out %s ne=[%lld %lld %lld %lld] type=%s buf=%s\n", t->name, (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], ggml_type_name(t->type), t->buffer ? ggml_backend_buffer_name(t->buffer) : "null");
     cb_data->save_tensor_for_layer(t);
     return 1;
 }
