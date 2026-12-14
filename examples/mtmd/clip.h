@@ -104,6 +104,10 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const struct clip_image_u8 * i
 struct ggml_tensor * clip_get_newline_tensor(const struct clip_ctx * ctx);
 
 bool clip_image_encode      (struct clip_ctx * ctx, int n_threads, struct clip_image_f32 * img, float * vec);
+// glm4v/glm5v video: encode one temporal pair of RGB frames (nx, ny multiples of patch_size*2; no resize).
+// Writes (nx/(2*patch)) * (ny/(2*patch)) rows of clip_n_mmproj_embd floats to vec.
+bool clip_image_encode_frame_pair(struct clip_ctx * ctx, int n_threads, int nx, int ny,
+                                  const unsigned char * rgb0, const unsigned char * rgb1, float * vec);
 bool clip_image_batch_encode(struct clip_ctx * ctx, int n_threads, const struct clip_image_f32_batch * imgs, float * vec);
 
 int clip_is_minicpmv(const struct clip_ctx * ctx);

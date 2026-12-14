@@ -276,6 +276,10 @@ struct clip_image_f32 {
 
     std::vector<float> buf;
 
+    // glm4v/glm5v video: the second frame of a temporal pair (same nx/ny, RGB interleaved like buf).
+    // Empty for a still image, whose one frame then feeds both temporal kernels.
+    std::vector<float> buf_t1;
+
     // deepseek4v: leading IMAGE_PAD embeddings, aligns IMAGE_START to the compressor boundary
     int32_t lead_pad = 0;
 };

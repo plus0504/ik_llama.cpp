@@ -1313,11 +1313,19 @@ struct clip_graph {
     }
 
     // GLM4V patch embedding: decoupled temporal conv + 2x2 tile reorder
+    // A video frame pair (img.buf_t1 set) puts its second frame through the second temporal kernel, as the
+    // Conv3d (temporal_patch_size 2) does; a still image goes through both kernels.
     ggml_tensor * build_inp_glm4v() {
         ggml_tensor * inp_raw = build_inp_raw();
+        ggml_tensor * inp_raw_t1 = inp_raw;
+        if (!img.buf_t1.empty()) {
+            inp_raw_t1 = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, img.nx, img.ny, 3);
+            ggml_set_name(inp_raw_t1, "inp_raw_t1");
+            ggml_set_input(inp_raw_t1);
+        }
         ggml_tensor * inp = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw, patch_size, patch_size, 0, 0, 1, 1);
         inp = ggml_add(ctx0, inp,
-                ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw, patch_size, patch_size, 0, 0, 1, 1));
+                ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_raw_t1, patch_size, patch_size, 0, 0, 1, 1));
         inp = ggml_permute(ctx0, inp, 1, 2, 0, 3);
         inp = ggml_cont_4d(ctx0, inp, n_embd*2, n_patches_x/2, n_patches_y, 1);
         inp = ggml_reshape_4d(ctx0, inp, n_embd*2, n_patches_x/2, 2, n_patches_y/2);
@@ -6446,6 +6454,32 @@ static std::vector<std::vector<float>> get_2d_sincos_pos_embed(int embed_dim, co
     return pos_embed_2d;
 }
 
+bool clip_image_encode_frame_pair(struct clip_ctx * ctx, const int n_threads, int nx, int ny,
+                                  const unsigned char * rgb0, const unsigned char * rgb1, float * vec) {
+    const projector_type proj = ctx->proj_type();
+    if (proj != PROJECTOR_TYPE_GLM4V && proj != PROJECTOR_TYPE_GLM5V) {
+        LOG_ERR("%s: frame pairs need a glm4v/glm5v projector\n", __func__);
+        return false;
+    }
+    const int align = ctx->model.hparams.patch_size * 2;
+    if (nx <= 0 || ny <= 0 || nx % align || ny % align) {
+        LOG_ERR("%s: %dx%d is not a multiple of %d\n", __func__, nx, ny, align);
+        return false;
+    }
+    const auto & hp = ctx->model.hparams;
+    clip_image_u8 u8;
+    u8.nx = nx;
+    u8.ny = ny;
+    u8.buf.assign(rgb0, rgb0 + (size_t) 3 * nx * ny);
+    clip_image_f32 f0;
+    normalize_image_u8_to_f32(u8, f0, hp.image_mean, hp.image_std);
+    u8.buf.assign(rgb1, rgb1 + (size_t) 3 * nx * ny);
+    clip_image_f32 f1;
+    normalize_image_u8_to_f32(u8, f1, hp.image_mean, hp.image_std);
+    f0.buf_t1 = std::move(f1.buf);
+    return clip_image_encode(ctx, n_threads, &f0, vec);
+}
+
 bool clip_image_encode(struct clip_ctx * ctx, const int n_threads, clip_image_f32 * img, float * vec) {
     clip_image_f32_batch imgs;
     clip_image_f32_ptr img_copy(clip_image_f32_init());
@@ -6548,6 +6582,20 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
             }
         }
         set_input_f32("inp_raw", inp_raw);
+
+        // glm4v/glm5v video: the pair's second frame, planar like inp_raw
+        if (!imgs.entries[0]->buf_t1.empty()) {
+            const auto & e = *imgs.entries[0];
+            const size_t n = (size_t) e.nx * e.ny;
+            GGML_ASSERT(e.buf_t1.size() == 3 * n);
+            std::vector<float> inp_t1(3 * n);
+            for (size_t i = 0; i < n; i++) {
+                inp_t1[      i] = e.buf_t1[3*i    ];
+                inp_t1[1*n + i] = e.buf_t1[3*i + 1];
+                inp_t1[2*n + i] = e.buf_t1[3*i + 2];
+            }
+            set_input_f32("inp_raw_t1", inp_t1);
+        }
 
     } else {
         // audio input

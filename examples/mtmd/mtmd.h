@@ -223,6 +223,10 @@ MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
 // the reading size (in bytes) is equal to:
 // llama_model_n_embd(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)
 MTMD_API float * mtmd_get_output_embd(mtmd_context * ctx);
+// glm4v/glm5v video: encode one temporal pair of frames given at their final size (nx, ny multiples of
+// 2*patch_size, the same for both bitmaps); the rows, (nx/28)*(ny/28) for GLM, go to mtmd_get_output_embd.
+// Returns the row count, or -1 on error.
+MTMD_API int32_t mtmd_encode_frame_pair(mtmd_context * ctx, const mtmd_bitmap * frame0, const mtmd_bitmap * frame1);
 MTMD_API int32_t mtmd_get_memory_usage(const mtmd_context * ctx, struct llama_memory_buft * usage, int32_t n_max);
 MTMD_API mtmd_input_chunk * mtmd_create_input_chunk(void);
 MTMD_API mtmd_input_chunk * mtmd_input_chunk_from_json(json & j);

@@ -928,6 +928,25 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
     return ok ? 0 : 1;
 }
 
+int32_t mtmd_encode_frame_pair(mtmd_context * ctx, const mtmd_bitmap * frame0, const mtmd_bitmap * frame1) {
+    if (!ctx->ctx_v || !frame0 || !frame1 || frame0->is_audio || frame1->is_audio ||
+        frame0->nx != frame1->nx || frame0->ny != frame1->ny) {
+        LOG_ERR("%s: needs a vision model and two frames of the same size\n", __func__);
+        return -1;
+    }
+    const int align = clip_get_patch_size(ctx->ctx_v) * 2;
+    const int nx = (int) frame0->nx, ny = (int) frame0->ny;
+    if (nx % align || ny % align) {
+        LOG_ERR("%s: %dx%d is not a multiple of %d\n", __func__, nx, ny, align);
+        return -1;
+    }
+    const int n_rows = (nx / align) * (ny / align);
+    ctx->image_embd_v.resize((size_t) n_rows * clip_n_mmproj_embd(ctx->ctx_v));
+    const bool ok = clip_image_encode_frame_pair(ctx->ctx_v, ctx->n_threads, nx, ny,
+                                                 frame0->data.data(), frame1->data.data(), ctx->image_embd_v.data());
+    return ok ? n_rows : -1;
+}
+
 float * mtmd_get_output_embd(mtmd_context * ctx) {
     return ctx->image_embd_v.data();
 }
